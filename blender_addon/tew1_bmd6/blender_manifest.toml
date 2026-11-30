@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "tew1_bmd6"
-version = "2.8.0"
+version = "3.0.0"
 name = "TEW1 BMD6 & TEW Physical 制作套件 (Blender 4-5)"
-tagline = "内置原版模型提取、自动回收隐藏废槽(防pl0000_ng超31槽)、MMD/VRChat一键对骨(防双开门+脚掌1:1+内衣防穿模)、按贴图去重材质、断肢拆分与物理表情"
+tagline = "一键导出全章节27模型+v3物理表情包、Steam正版直提模板、自动回收删除/隐藏原版废槽、MMD/VRChat关节拟合对骨与自动BC3高光材质"
 maintainer = "TEW1 Mod Tools"
 type = "add-on"
 

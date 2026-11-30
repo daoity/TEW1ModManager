@@ -27,7 +27,8 @@ HEAD_ONLY_SLOTS = frozenset({
 
 UNSAFE_HEAD_SLOTS = frozenset({
     "m_beard", "m_beard1", "m_Cornea", "m_cornea",
-    "m_vest__nv", "m_holster__lt", "m_coat_button", "m_hand_r", "m_necktie",
+    "m_vest__nv", "m_holster__lt", "m_coat_button",
+    "m_hand_l", "m_hand_r", "m_r_shrit_arm__na", "m_r_sholder", "m_necktie",
     "m_shirt__nn", "m_pants", "m_pants_leg__np", "m_boots1", "m_boots2__bt",
 })
 
@@ -89,13 +90,20 @@ def slot_role_tag(name):
 
 
 def count_recyclable_slots(rig, model):
-    """Count zero-hidden non-Havok stock slots that export_model() automatically recycles for appended meshes."""
-    count = 0
+    """Count zero-hidden or deleted non-Havok stock slots that export_model() automatically recycles for appended meshes."""
+    present = {}
     for obj in rig.children:
-        if obj.type != "MESH" or not obj.get(ZERO_HIDE):
+        if obj.type != "MESH" or SLOT not in obj:
             continue
         slot = int(obj.get(SLOT, -2))
-        if 0 <= slot < len(model.surfaces) and not is_havok_surface(model.surfaces[slot].name):
+        if 0 <= slot < len(model.surfaces):
+            present[slot] = obj
+    count = 0
+    for slot, surf in enumerate(model.surfaces):
+        if is_havok_surface(surf.name):
+            continue
+        obj = present.get(slot)
+        if obj is None or obj.get(ZERO_HIDE):
             count += 1
     return count
 
@@ -184,12 +192,17 @@ def validate_rig_for_export(rig):
                     f"建议改为「安全清零隐藏」并把自定义头发放到 m_face。"
                 )
 
-        # Check unsafe head/hair slot placement
+        # Check unsafe head/hair slot placement (check both object name and primary material name)
         low_obj = obj.name.lower()
-        looks_head = any(k in low_obj for k in ("hair", "face", "head", "brow", "lash", "eye", "发", "头", "脸", "眼"))
+        low_mat = (mesh.materials[0].name.lower() if (mesh.materials and mesh.materials[0]) else "")
+        looks_head = any(
+            k in low_obj or k in low_mat
+            for k in ("hair", "face", "head", "brow", "lash", "eye", "tear", "发", "头", "脸", "眼", "泪")
+        )
         if looks_head and surf_name in UNSAFE_HEAD_SLOTS:
+            mat_hint = f" (材质 {mesh.materials[0].name})" if (mesh.materials and mesh.materials[0]) else ""
             warnings.append(
-                f"网格 {obj.name} 疑似头部/头发部件，但绑定在 {surf_name}，断头处决时会悬浮残留！建议改放到 m_face / m_mouth3 / m_tong。"
+                f"网格 {obj.name}{mat_hint} 疑似头部/眼睛/头发部件，但绑定在 {surf_name}，断头或断臂时会悬浮/错位消失！建议改放到 m_face / m_mouth3 / m_tong。"
             )
 
         # Check material path

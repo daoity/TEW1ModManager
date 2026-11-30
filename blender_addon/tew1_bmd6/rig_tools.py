@@ -2,6 +2,7 @@
 Built-in ModToolkit MMD & VRChat presets, 1-click bone renaming with aux weight merging,
 MMD A-Pose to T-Pose (Shape-Key-safe LBS bake), and 1-click Align & Bind to TEW1 template rig."""
 
+import contextlib
 import fnmatch
 import math
 import re
@@ -232,6 +233,41 @@ PRESET_TABLES = {
     "VRCHAT": (VRCHAT_PRESET, ()),
 }
 
+# Regex rules for extra corrective/twist helper bones (e.g. Endfield / UE / 3dsMax Bip001_*_ty_plus, FingerTop1..4)
+_BIP_AUX_PATTERNS = (
+    (re.compile(r"^bip0*\d+[_ ]l[_ ]clavicle", re.I), "clavicle_L"),
+    (re.compile(r"^bip0*\d+[_ ]r[_ ]clavicle", re.I), "clavicle_R"),
+    (re.compile(r"^bip0*\d+[_ ]l[_ ]upperarm", re.I), "upperarm_L"),
+    (re.compile(r"^bip0*\d+[_ ]r[_ ]upperarm", re.I), "upperarm_R"),
+    (re.compile(r"^bip0*\d+[_ ]l[_ ]forearm", re.I), "forearm_L"),
+    (re.compile(r"^bip0*\d+[_ ]r[_ ]forearm", re.I), "forearm_R"),
+    (re.compile(r"^bip0*\d+[_ ]l[_ ](?:hand|fingertop)", re.I), "hand_L"),
+    (re.compile(r"^bip0*\d+[_ ]r[_ ](?:hand|fingertop)", re.I), "hand_R"),
+    (re.compile(r"^bip0*\d+[_ ]l[_ ]thigh", re.I), "thigh_L"),
+    (re.compile(r"^bip0*\d+[_ ]r[_ ]thigh", re.I), "thigh_R"),
+    (re.compile(r"^bip0*\d+[_ ]l[_ ](?:calf|shin)", re.I), "shin_L"),
+    (re.compile(r"^bip0*\d+[_ ]r[_ ](?:calf|shin)", re.I), "shin_R"),
+    (re.compile(r"^bip0*\d+[_ ]l[_ ]foot", re.I), "foot_L"),
+    (re.compile(r"^bip0*\d+[_ ]r[_ ]foot", re.I), "foot_R"),
+)
+
+_CORRECTIVE_SUFFIX_RE = re.compile(
+    r"(?:_(?:tx|ty|tz|rx|ry|rz)_(?:plus|minus)|_(?:twist|helper|correct|sup|adj|roll)\d*)$",
+    re.I,
+)
+
+_FACIAL_AUX_KEYWORDS = (
+    "face_head", "jawjoint", "tooth", "tongue", "cheek", "pupil", "highlight", "irissd", "linejoint",
+    "eyelid", "eyebrow", "eyelash", "mouth", "lip", "nose",
+    "牙", "嘴", "眉", "眼", "二重", "目", "瞳", "鼻", "舌", "口", "頬", "唇", "歯", "顎",
+)
+
+_PHYSICS_KEEP_KEYWORDS = (
+    "hair", "ear", "hat", "tail", "cloak", "skirt", "ribbon", "bow", "cloth", "cape", "coat",
+    "sleeve", "scarf", "necklace", "shoelace", "strap", "belt", "wing", "ahoge", "ponytail", "braid",
+    "髪", "前髪", "後髪", "横髪", "耳", "帽", "尾", "裙", "スカート", "帯", "飾", "リボン", "袖", "マント",
+)
+
 
 def _norm_key(name):
     return re.sub(r"[\s._-]+", "", name).lower()
@@ -244,8 +280,19 @@ def _is_excluded(name, patterns):
     return False
 
 
+def _is_descendant_of(bone, ancestor_name):
+    cur = bone.parent
+    while cur is not None:
+        if cur.name == ancestor_name:
+            return True
+        cur = cur.parent
+    return False
+
+
 def match_preset_bones(arm_obj, preset_id):
-    """Return (std_to_main, aux_to_target_std) matched against arm_obj's bones."""
+    """Return (std_to_main, aux_to_target_std) matched against arm_obj's bones.
+    Supports MMD, VRChat/Unity, already-renamed TEW1 native names, Bip001 corrective bones,
+    and facial helper bones under head (preserving hair/ear/hat/cloth physics bones)."""
     table, excludes = PRESET_TABLES[preset_id]
     bone_names = [b.name for b in arm_obj.data.bones if not _is_excluded(b.name, excludes)]
     exact = {n: n for n in bone_names}
@@ -267,7 +314,19 @@ def match_preset_bones(arm_obj, preset_id):
     aux_to_std = {}
     used = set()
     for std_key, (mains, auxs) in table.items():
-        m = find_one(mains)
+        # Prefer already-renamed TEW1 native bone name FIRST so re-running on a previously renamed MMD rig
+        # never lets leftover duplicate IK bones (足.L/ひざ.L) steal the match from l_thigh/l_shin!
+        tew_fallback = TEW1_TARGET_BONES.get(std_key)
+        cand_mains = list(mains)
+        if tew_fallback and tew_fallback not in cand_mains and std_key not in (
+            "spine_03",
+            "upperarm_twist_01_L", "upperarm_twist_02_L", "upperarm_twist_03_L",
+            "forearm_twist_01_L", "forearm_twist_02_L", "forearm_twist_03_L",
+            "upperarm_twist_01_R", "upperarm_twist_02_R", "upperarm_twist_03_R",
+            "forearm_twist_01_R", "forearm_twist_02_R", "forearm_twist_03_R",
+        ):
+            cand_mains.insert(0, tew_fallback)
+        m = find_one(cand_mains)
         if m and m not in used:
             std_to_main[std_key] = m
             used.add(m)
@@ -276,6 +335,40 @@ def match_preset_bones(arm_obj, preset_id):
             if found and found != m and found not in used:
                 aux_to_std[found] = std_key
                 used.add(found)
+
+    # Extra pass 1: recognize Bip001 corrective/twist/FingerTop bones and corrective leaf helpers
+    main_to_std = {v: k for k, v in std_to_main.items()}
+    for b in arm_obj.data.bones:
+        n = b.name
+        if n in used or _is_excluded(n, excludes):
+            continue
+        matched_std = None
+        for rx, std_key in _BIP_AUX_PATTERNS:
+            if rx.search(n):
+                matched_std = std_key
+                break
+        if matched_std is None and not b.children and _CORRECTIVE_SUFFIX_RE.search(n):
+            p = b.parent
+            if p is not None:
+                matched_std = main_to_std.get(p.name) or aux_to_std.get(p.name)
+        if matched_std is not None:
+            aux_to_std[n] = matched_std
+            used.add(n)
+
+    # Extra pass 2: merge static facial rig helper bones under head into head (never touch hair/ear/hat physics!)
+    head_bone_name = std_to_main.get("head")
+    if head_bone_name:
+        for b in arm_obj.data.bones:
+            n = b.name
+            if n in used or _is_excluded(n, excludes):
+                continue
+            low = n.lower()
+            if any(pk in low for pk in _PHYSICS_KEEP_KEYWORDS):
+                continue
+            if any(fk in low for fk in _FACIAL_AUX_KEYWORDS) and _is_descendant_of(b, head_bone_name):
+                aux_to_std[n] = "head"
+                used.add(n)
+
     return std_to_main, aux_to_std
 
 
@@ -299,6 +392,133 @@ def attached_meshes(arm_obj):
         if found is arm_obj or (found is None and obj.parent is arm_obj):
             out.append(obj)
     return out
+
+
+@contextlib.contextmanager
+def _muted_constraints(arm_obj):
+    """Temporarily mute all pose bone constraints on arm_obj (prevents MMD IK/TRANSFORM constraints fighting alignment)."""
+    saved = []
+    if arm_obj and arm_obj.type == "ARMATURE" and arm_obj.pose:
+        for pb in arm_obj.pose.bones:
+            for c in pb.constraints:
+                saved.append((c, c.mute))
+                c.mute = True
+        bpy.context.view_layer.update()
+    try:
+        yield
+    finally:
+        for c, was_muted in saved:
+            c.mute = was_muted
+        if saved:
+            bpy.context.view_layer.update()
+
+
+def _reparent_aux_children_to_main(arm_obj, std_to_main, aux_to_std):
+    """Reparent physics/accessory child bones attached to duplicate MMD aux/twist bones (e.g. shoelace under ひざ.L,
+    armband under 腕捩.R) onto the canonical primary bone (ひざD.L / 腕.R) BEFORE pose alignment, so accessories move
+    with the limbs and never fall back to pelvis."""
+    if not aux_to_std:
+        return 0
+    # Map each final TEW1 bone name to its canonical primary bone in src_arm (never a twist/secondary bone!)
+    tew_to_primary = {}
+    secondary_std_keys = set()
+    for std_key, bname in std_to_main.items():
+        tew = TEW1_TARGET_BONES.get(std_key)
+        if not tew:
+            continue
+        if tew not in tew_to_primary:
+            tew_to_primary[tew] = bname
+        else:
+            secondary_std_keys.add(std_key)
+
+    primary_set = set(tew_to_primary.values())
+    non_primary_to_std = dict(aux_to_std)
+    for sk in secondary_std_keys:
+        bn = std_to_main.get(sk)
+        if bn:
+            non_primary_to_std[bn] = sk
+
+    plan = []
+    for b in arm_obj.data.bones:
+        if b.name in primary_set or b.name in non_primary_to_std or b.parent is None:
+            continue
+        # Walk up through consecutive aux/twist bones to find nearest canonical primary target
+        cur = b.parent
+        target_main = None
+        while cur is not None and cur.name in non_primary_to_std:
+            tew = TEW1_TARGET_BONES.get(non_primary_to_std[cur.name])
+            m = tew_to_primary.get(tew) if tew else None
+            if m and m in arm_obj.data.bones:
+                target_main = m
+                break
+            cur = cur.parent
+        if target_main and target_main != b.parent.name:
+            plan.append((b.name, target_main))
+    if not plan:
+        return 0
+
+    prev_active = bpy.context.view_layer.objects.active
+    prev_mode = bpy.context.mode
+    if prev_mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.context.view_layer.objects.active = arm_obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    eb = arm_obj.data.edit_bones
+    moved = 0
+    for child_name, parent_name in plan:
+        cb = eb.get(child_name)
+        pb = eb.get(parent_name)
+        if cb and pb and cb != pb:
+            cb.use_connect = False
+            cb.parent = pb
+            moved += 1
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.context.view_layer.objects.active = prev_active
+    bpy.context.view_layer.update()
+    return moved
+
+
+def _bake_mesh_transform_to_rig(obj, tgt_arm):
+    """Bake obj's non-identity transform relative to tgt_arm into mesh vertices & all Shape Keys via NumPy,
+    resetting obj to clean loc=(0,0,0), rot=(0,0,0), scale=(1,1,1) under tgt_arm."""
+    if obj.type != "MESH" or not obj.data or len(obj.data.vertices) == 0:
+        return False
+    rel = tgt_arm.matrix_world.inverted_safe() @ obj.matrix_world
+    rel_np = np.array(rel, dtype=np.float64)
+    is_identity = np.allclose(rel_np, np.eye(4), atol=1e-5)
+
+    if not is_identity:
+        mesh = obj.data
+        n = len(mesh.vertices)
+        rot_mat = rel_np[:3, :3]
+        trans = rel_np[:3, 3]
+
+        def xform(co_flat):
+            pts = co_flat.reshape(-1, 3).astype(np.float64)
+            out = pts @ rot_mat.T + trans
+            return out.astype(np.float32).ravel()
+
+        co = np.empty(n * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", co)
+        mesh.vertices.foreach_set("co", xform(co))
+
+        if mesh.shape_keys and mesh.shape_keys.key_blocks:
+            for kb in mesh.shape_keys.key_blocks:
+                kco = np.empty(n * 3, dtype=np.float32)
+                kb.data.foreach_get("co", kco)
+                kb.data.foreach_set("co", xform(kco))
+
+        # Handle negative determinant (mirrored scale)
+        if np.linalg.det(rot_mat) < 0:
+            mesh.flip_normals()
+        mesh.update()
+
+    obj.parent = tgt_arm
+    obj.matrix_parent_inverse = Matrix.Identity(4)
+    obj.location = (0.0, 0.0, 0.0)
+    obj.rotation_euler = (0.0, 0.0, 0.0)
+    obj.scale = (1.0, 1.0, 1.0)
+    return not is_identity
 
 
 def bake_pose_preserving_shapekeys(arm_obj):
@@ -390,7 +610,7 @@ def _merge_vertex_group(obj, src_name, dst_name):
     return True
 
 
-def rename_and_merge_to_tew1(arm_obj, preset_id, merge_aux=True):
+def rename_and_merge_to_tew1(arm_obj, preset_id, merge_aux=True, return_merged_map=False):
     """Rename source rig bones & attached mesh vertex groups from MMD/VRChat to TEW1 Sebastian names."""
     std_to_main, aux_to_std = match_preset_bones(arm_obj, preset_id)
     meshes = attached_meshes(arm_obj)
@@ -398,12 +618,14 @@ def rename_and_merge_to_tew1(arm_obj, preset_id, merge_aux=True):
     # Build safe 2-pass rename plan for primary bones first (avoids vertex group collision warnings!)
     rename_map = {}
     secondary_merges = []
+    merged_bone_to_tew = {}
     for std_key, src_name in std_to_main.items():
         tew_name = TEW1_TARGET_BONES.get(std_key)
         if not tew_name or src_name == tew_name:
             continue
         if tew_name in rename_map.values() or (tew_name in arm_obj.data.bones and tew_name not in std_to_main.values()):
             secondary_merges.append((src_name, tew_name))
+            merged_bone_to_tew[src_name] = tew_name
             continue
         rename_map[src_name] = tew_name
 
@@ -440,10 +662,13 @@ def rename_and_merge_to_tew1(arm_obj, preset_id, merge_aux=True):
             tew_name = TEW1_TARGET_BONES.get(std_key)
             if not tew_name:
                 continue
+            merged_bone_to_tew[aux_bone] = tew_name
             for obj in meshes:
                 if _merge_vertex_group(obj, aux_bone, tew_name):
                     merged_aux += 1
 
+    if return_merged_map:
+        return len(rename_map), merged_aux, len(meshes), merged_bone_to_tew
     return len(rename_map), merged_aux, len(meshes)
 
 
@@ -747,53 +972,123 @@ def fix_innerwear_clipping(skin_obj, inner_objs, tgt_arm=None, back_offset=0.22,
     return total_pushed, total_synced
 
 
-def _align_limb_poses(src_arm, tgt_arm, std_to_main):
-    """Rotate source limbs (upperarm/forearm/thigh/shin) in Pose Mode to match TEW1 template limb directions."""
-    pairs = (
-        ("upperarm_L", "forearm_L", "l_upperarm", "l_forearm"),
-        ("forearm_L",  "hand_L",    "l_forearm",  "l_hand"),
-        ("upperarm_R", "forearm_R", "r_upperarm", "r_forearm"),
-        ("forearm_R",  "hand_R",    "r_forearm",  "r_hand"),
-        ("thigh_L",    "shin_L",    "l_thigh",    "l_shin"),
-        ("shin_L",     "foot_L",    "l_shin",     "l_foot"),
-        ("thigh_R",    "shin_R",    "r_thigh",    "r_shin"),
-        ("shin_R",     "foot_R",    "r_shin",     "r_foot"),
+def _longitudinal_scale_matrix(axis_unit, k):
+    """Return 3x3 matrix S = I + (k - 1) * d d^T scaling strictly along axis_unit without altering cross-section."""
+    d = np.array([axis_unit.x, axis_unit.y, axis_unit.z], dtype=np.float64)
+    mat = np.eye(3, dtype=np.float64) + (float(k) - 1.0) * np.outer(d, d)
+    return Matrix(mat.tolist())
+
+
+def _align_limb_poses(src_arm, tgt_arm, std_to_main, fit_joints=True, preserve_proportions=True):
+    """Rotate (and optionally longitudinally fit) source limbs in Pose Mode to match TEW1 template joints.
+    - When fit_joints=True: aims upperarm->forearm->hand toward TEW1 elbow/wrist and thigh->shin->foot toward
+      TEW1 knee/ankle using clamped longitudinal-only scale (preserving arm/leg thickness, narrow shoulders,
+      and 1:1 rigid hands/feet/boots via exact inverse compensation on child bones).
+    - When preserve_proportions=True: preserves the character's true ankle-to-sole height on the leg endpoint
+      so boot/bare-foot soles stay flush at Z=0.10 without pushing the head/hands upward after re-grounding.
+    - Automatically mutes MMD IK/TRANSFORM constraints during posing so constraints never fight alignment."""
+    chains = (
+        # (s_a, s_b, s_c, t_a, t_b, t_c, scale_a_range, scale_b_range, fit_a, fit_b)
+        ("upperarm_L", "forearm_L", "hand_L", "l_upperarm", "l_forearm", "l_hand", (0.85, 1.22), (0.85, 1.25), 0.72, 0.95),
+        ("upperarm_R", "forearm_R", "hand_R", "r_upperarm", "r_forearm", "r_hand", (0.85, 1.22), (0.85, 1.25), 0.72, 0.95),
+        ("thigh_L",    "shin_L",    "foot_L", "l_thigh",    "l_shin",    "l_foot", (0.86, 1.16), (0.80, 1.15), 0.75, 0.95),
+        ("thigh_R",    "shin_R",    "foot_R", "r_thigh",    "r_shin",    "r_foot", (0.86, 1.16), (0.80, 1.15), 0.75, 0.95),
     )
-    bpy.context.view_layer.objects.active = src_arm
-    bpy.ops.object.mode_set(mode="POSE")
-    aligned = 0
-    for s_a, s_b, t_a, t_b in pairs:
-        na, nb = std_to_main.get(s_a), std_to_main.get(s_b)
-        if not (na and nb and na in src_arm.pose.bones and nb in src_arm.pose.bones):
-            continue
-        ta_pos = _world_bone_head(tgt_arm, t_a)
-        tb_pos = _world_bone_head(tgt_arm, t_b)
-        if ta_pos is None or tb_pos is None:
-            continue
-        tgt_dir = (tb_pos - ta_pos).normalized()
+
+    arm_rot = src_arm.matrix_world.to_3x3()
+    arm_rot_inv = arm_rot.inverted_safe()
+    src_sole_z = _mesh_lowest_z_world(src_arm) if preserve_proportions else None
+    tgt_ground_z = (tgt_arm.matrix_world @ Vector((0.0, 0.0, 0.10))).z
+
+    def apply_world_linear(pb, lin_world_3x3):
+        lin_arm = (arm_rot_inv @ lin_world_3x3 @ arm_rot).to_4x4()
+        cur = pb.matrix.copy()
+        new_m = lin_arm @ cur
+        new_m.translation = cur.translation
+        pb.matrix = new_m
+        bpy.context.view_layer.update()
+
+    def align_segment(na, nb, target_pt, fallback_dir, scale_bounds, fit_w):
         pa, pb = src_arm.pose.bones[na], src_arm.pose.bones[nb]
         sa_pos = src_arm.matrix_world @ pa.head
         sb_pos = src_arm.matrix_world @ pb.head
-        if (sb_pos - sa_pos).length < 1e-6 or tgt_dir.length < 1e-6:
-            continue
-        src_dir = (sb_pos - sa_pos).normalized()
-        rot_world = src_dir.rotation_difference(tgt_dir).to_matrix()
-        # Convert world rotation into armature local rotation around pa.head
-        arm_rot = src_arm.matrix_world.to_3x3()
-        rot_arm = (arm_rot.inverted_safe() @ rot_world @ arm_rot).to_4x4()
-        cur = pa.matrix.copy()
-        new_m = rot_arm @ cur
-        new_m.translation = cur.translation
-        pa.matrix = new_m
-        bpy.context.view_layer.update()
-        aligned += 1
-    bpy.ops.object.mode_set(mode="OBJECT")
+        src_vec = sb_pos - sa_pos
+        src_len = src_vec.length
+        if src_len < 1e-6 or fallback_dir.length < 1e-6:
+            return False
+        src_dir = src_vec / src_len
+
+        if fit_joints and target_pt is not None:
+            # Blend between direction-only natural endpoint and exact target joint head
+            natural_end = sa_pos + fallback_dir * src_len
+            aim_pt = natural_end.lerp(target_pt, fit_w)
+            aim_vec = aim_pt - sa_pos
+            if aim_vec.length < 1e-5:
+                return False
+            desired_dir = aim_vec.normalized()
+            k = max(scale_bounds[0], min(scale_bounds[1], aim_vec.length / src_len))
+        else:
+            desired_dir = fallback_dir.normalized()
+            k = 1.0
+
+        rot_w = src_dir.rotation_difference(desired_dir).to_matrix()
+        if abs(k - 1.0) > 1e-4:
+            s_w = _longitudinal_scale_matrix(desired_dir, k)
+            s_inv = _longitudinal_scale_matrix(desired_dir, 1.0 / k)
+            apply_world_linear(pa, s_w @ rot_w)
+            # Counter-scale child bone so forearm/hand/shin/foot & all descendants stay strictly 1:1 rigid!
+            apply_world_linear(pb, s_inv)
+        else:
+            apply_world_linear(pa, rot_w)
+        return True
+
+    aligned = 0
+    bpy.context.view_layer.objects.active = src_arm
+    with _muted_constraints(src_arm):
+        bpy.ops.object.mode_set(mode="POSE")
+        for s_a, s_b, s_c, t_a, t_b, t_c, rng_a, rng_b, fw_a, fw_b in chains:
+            na, nb, nc = std_to_main.get(s_a), std_to_main.get(s_b), std_to_main.get(s_c)
+            ta = _world_bone_head(tgt_arm, t_a)
+            tb = _world_bone_head(tgt_arm, t_b)
+            tc = _world_bone_head(tgt_arm, t_c)
+
+            # Save foot horizontal orientation & true ankle-to-sole height so boot soles stay flush at Z=0.10
+            is_leg = s_c.startswith("foot_")
+            orig_foot_world_rot = None
+            tc_fit = tc
+            if is_leg and nc and nc in src_arm.pose.bones:
+                orig_foot_world_rot = (arm_rot @ src_arm.pose.bones[nc].matrix.to_3x3()).copy()
+                if preserve_proportions and src_sole_z is not None and tc is not None:
+                    orig_foot_z = (src_arm.matrix_world @ src_arm.pose.bones[nc].head).z
+                    keep_ankle_z = tgt_ground_z + max(0.0, orig_foot_z - src_sole_z)
+                    tc_fit = Vector((tc.x, tc.y, keep_ankle_z))
+
+            if na and nb and na in src_arm.pose.bones and nb in src_arm.pose.bones and ta and tb:
+                if align_segment(na, nb, tb, (tb - ta).normalized(), rng_a, fw_a):
+                    aligned += 1
+            if nb and nc and nb in src_arm.pose.bones and nc in src_arm.pose.bones and tb and tc:
+                if align_segment(nb, nc, tc_fit, (tc - tb).normalized(), rng_b, fw_b):
+                    aligned += 1
+
+            # Keep foot sole horizontal (1:1 rigid foot, no ankle tilt from shin angle change)
+            if is_leg and orig_foot_world_rot is not None and nc in src_arm.pose.bones:
+                pc = src_arm.pose.bones[nc]
+                cur = pc.matrix.copy()
+                new_rot = (arm_rot_inv @ orig_foot_world_rot).to_4x4()
+                new_rot.translation = cur.translation
+                pc.matrix = new_rot
+                bpy.context.view_layer.update()
+
+        bpy.ops.object.mode_set(mode="OBJECT")
     return aligned
 
 
-def _copy_physics_bones_to_target(src_arm, tgt_arm, meshes):
-    """Copy non-native weighted bones (e.g. hair/ribbon/skirt chains) from src_arm onto tgt_arm."""
+def _copy_physics_bones_to_target(src_arm, tgt_arm, meshes, merged_bone_to_tew=None):
+    """Copy non-native weighted physics bones (hair/ear/ribbon/skirt/cloak/shoelace chains) from src_arm onto tgt_arm.
+    Redirects any parent that was merged as an auxiliary/duplicate bone (e.g. ひざ.L -> l_shin, 腕捩.R -> r_upperarm)
+    directly to its native TEW1 bone so junk bones are never copied and accessories never fall back to pelvis."""
     tgt_existing = set(tgt_arm.data.bones.keys())
+    merged_map = merged_bone_to_tew or {}
     weighted_names = set()
     for obj in meshes:
         vgs = {vg.index: vg.name for vg in obj.vertex_groups}
@@ -802,20 +1097,28 @@ def _copy_physics_bones_to_target(src_arm, tgt_arm, meshes):
                 if g.weight > 1e-4:
                     weighted_names.add(vgs[g.group])
 
-    # Collect non-native weighted bones plus their non-native ancestors up to a native TEW1 bone
+    def _mapped_native(bname):
+        if bname in tgt_existing:
+            return bname
+        mapped = merged_map.get(bname)
+        if mapped and mapped in tgt_existing:
+            return mapped
+        return None
+
+    # Collect non-native weighted bones plus their non-native ancestors up to a native (or merged-to-native) TEW1 bone
     to_copy = []
     seen = set()
 
     def collect(b):
-        if b is None or b.name in tgt_existing or b.name in seen:
+        if b is None or _mapped_native(b.name) is not None or b.name in seen:
             return
-        if b.parent is not None and b.parent.name not in tgt_existing:
+        if b.parent is not None and _mapped_native(b.parent.name) is None:
             collect(b.parent)
         seen.add(b.name)
         to_copy.append(b.name)
 
     for b in src_arm.data.bones:
-        if b.name not in tgt_existing and b.name in weighted_names:
+        if _mapped_native(b.name) is None and b.name in weighted_names:
             collect(b)
 
     if not to_copy:
@@ -829,9 +1132,17 @@ def _copy_physics_bones_to_target(src_arm, tgt_arm, meshes):
         tail_t = src_to_tgt @ sb.tail_local
         if (tail_t - head_t).length < 1e-4:
             tail_t = head_t + Vector((0.0, 0.0, -1.0))
-        parent_name = sb.parent.name if sb.parent else "head"
-        if parent_name not in tgt_existing and parent_name not in seen:
-            parent_name = "head" if "head" in tgt_existing else "pelvis"
+        parent_name = "head"
+        if sb.parent is not None:
+            resolved = _mapped_native(sb.parent.name)
+            if resolved is not None:
+                parent_name = resolved
+            elif sb.parent.name in seen:
+                parent_name = sb.parent.name
+            else:
+                parent_name = "head" if "head" in tgt_existing else "pelvis"
+        elif "head" not in tgt_existing:
+            parent_name = "pelvis"
         src_data.append((bname, head_t, tail_t, parent_name))
 
     bpy.context.view_layer.objects.active = tgt_arm
@@ -850,7 +1161,7 @@ def _copy_physics_bones_to_target(src_arm, tgt_arm, meshes):
     bpy.ops.object.mode_set(mode="OBJECT")
 
     # Ensure vertices weighted ONLY to copied physics bones also get a fallback native parent weight
-    # (so TEW1 BMD6 export never rejects hair vertices as "unweighted to native skeleton")
+    # (so TEW1 BMD6 export never rejects hair/accessory vertices as "unweighted to native skeleton")
     phys_set = set(to_copy)
     native_parent = {}
     for bname in to_copy:
@@ -915,6 +1226,11 @@ class TEW1RigToolsSettings(bpy.types.PropertyGroup):
         name="自动姿态对骨（保留形态键）",
         default=True,
         description="自动把源角色手臂与双腿旋转对齐到 TEW1 模板姿势，并通过 LBS 烘焙完整保留所有面部形态键",
+    )
+    fit_joints_to_target: BoolProperty(
+        name="关节位置拟合（手腕/膝盖/脚踝贴合模板）",
+        default=True,
+        description="在保持原版窄肩与 1:1 手脚的基础上，沿四肢轴向柔和拟合肘/腕/膝/踝位置到塞巴斯蒂安骨架（解决手够不到武器、弯膝折在小腿肚的问题）",
     )
     preserve_original_proportions: BoolProperty(
         name="保持原版肩宽与脚掌 1:1 比例（防双开门/防大脚）",
@@ -982,31 +1298,32 @@ class TEW1MmdAToTPose(bpy.types.Operator):
         left_axis = Vector((hl.x - hr.x, hl.y - hr.y, 0.0)).normalized() if (hl and hr and (hl - hr).length > 1e-5) else Vector((1.0, 0.0, 0.0))
 
         bpy.context.view_layer.objects.active = src
-        bpy.ops.object.mode_set(mode="POSE")
         count = 0
         arm_rot = src.matrix_world.to_3x3()
-        for key, sign in (("upperarm_L", 1.0), ("upperarm_R", -1.0)):
-            bname = std_to_main.get(key)
-            if not bname or bname not in src.pose.bones:
-                continue
-            pb = src.pose.bones[bname]
-            bone_vec = (arm_rot @ (pb.bone.tail_local - pb.bone.head_local)).normalized()
-            if bone_vec.length < 1e-6:
-                continue
-            target_dir = left_axis * sign
-            rot_world = bone_vec.rotation_difference(target_dir).to_matrix()
-            rot_arm = (arm_rot.inverted_safe() @ rot_world @ arm_rot).to_4x4()
-            cur = pb.matrix.copy()
-            new_m = rot_arm @ cur
-            new_m.translation = cur.translation
-            pb.matrix = new_m
-            bpy.context.view_layer.update()
-            count += 1
-        bpy.ops.object.mode_set(mode="OBJECT")
-        if count == 0:
-            self.report({"WARNING"}, "未在源骨架中找到左右上臂骨骼。")
-            return {"CANCELLED"}
-        n_mesh = bake_pose_preserving_shapekeys(src)
+        with _muted_constraints(src):
+            bpy.ops.object.mode_set(mode="POSE")
+            for key, sign in (("upperarm_L", 1.0), ("upperarm_R", -1.0)):
+                bname = std_to_main.get(key)
+                if not bname or bname not in src.pose.bones:
+                    continue
+                pb = src.pose.bones[bname]
+                bone_vec = (arm_rot @ (pb.bone.tail_local - pb.bone.head_local)).normalized()
+                if bone_vec.length < 1e-6:
+                    continue
+                target_dir = left_axis * sign
+                rot_world = bone_vec.rotation_difference(target_dir).to_matrix()
+                rot_arm = (arm_rot.inverted_safe() @ rot_world @ arm_rot).to_4x4()
+                cur = pb.matrix.copy()
+                new_m = rot_arm @ cur
+                new_m.translation = cur.translation
+                pb.matrix = new_m
+                bpy.context.view_layer.update()
+                count += 1
+            bpy.ops.object.mode_set(mode="OBJECT")
+            if count == 0:
+                self.report({"WARNING"}, "未在源骨架中找到左右上臂骨骼。")
+                return {"CANCELLED"}
+            n_mesh = bake_pose_preserving_shapekeys(src)
         self.report({"INFO"}, f"已完成 A→T 姿势转换（处理 {count} 根上臂，无损烘焙 {n_mesh} 个含形态键网格）。")
         return {"FINISHED"}
 
@@ -1100,10 +1417,13 @@ class TEW1OneClickAlignAndBind(bpy.types.Operator):
             bpy.ops.object.mode_set(mode="OBJECT")
 
         pid = detect_source_preset(src)[0] if st.source_preset == "AUTO" else st.source_preset
-        std_to_main, _ = match_preset_bones(src, pid)
+        std_to_main, aux_to_std = match_preset_bones(src, pid)
         if len(std_to_main) < 4:
             self.report({"ERROR"}, f"按 {pid} 预设仅匹配到 {len(std_to_main)} 根骨骼，请确认源骨架类型。")
             return {"CANCELLED"}
+
+        # Step 0: Reparent accessories attached to duplicate MMD aux bones (e.g. shoelace under ひざ.L -> ひざD.L)
+        reparented_aux = _reparent_aux_children_to_main(src, std_to_main, aux_to_std)
 
         # Step 1: Align facing, scale, thigh-midpoint X, and true sole-bottom ground Z
         scale = _align_armature_transform(src, tgt, std_to_main, preserve_proportions=st.preserve_original_proportions)
@@ -1116,25 +1436,38 @@ class TEW1OneClickAlignAndBind(bpy.types.Operator):
             tgt_inv = tgt.matrix_world.inverted_safe()
             src_upper_y = 0.5 * (abs((tgt_inv @ src_lu_w).y) + abs((tgt_inv @ src_ru_w).y))
 
-        # Step 2: Pose-align limbs & bake into vertices + Shape Keys
+        # Step 2: Pose-align & joint-fit limbs (with MMD constraints muted) & bake into vertices + Shape Keys
         aligned_limbs = 0
         if st.align_limb_pose:
-            aligned_limbs = _align_limb_poses(src, tgt, std_to_main)
+            aligned_limbs = _align_limb_poses(
+                src, tgt, std_to_main,
+                fit_joints=st.fit_joints_to_target,
+                preserve_proportions=st.preserve_original_proportions,
+            )
             if aligned_limbs > 0:
-                bake_pose_preserving_shapekeys(src)
+                with _muted_constraints(src):
+                    bake_pose_preserving_shapekeys(src)
+                # Re-ground soles cleanly to Z=0.10 after leg length fitting
+                if st.preserve_original_proportions:
+                    src_meshes = attached_meshes(src)
+                    sole_z = _mesh_lowest_z_world(src, src_meshes)
+                    tgt_ground_z = (tgt.matrix_world @ Vector((0.0, 0.0, 0.10))).z
+                    if sole_z is not None and abs(tgt_ground_z - sole_z) > 1e-3:
+                        src.location.z += (tgt_ground_z - sole_z)
+                        bpy.context.view_layer.update()
 
-        # Step 3: Rename bones & merge aux weights to TEW1 Sebastian names
-        renamed, merged, n_mesh = rename_and_merge_to_tew1(src, pid, merge_aux=st.merge_aux_weights)
+        # Step 3: Rename bones & merge aux/Bip001/facial weights to TEW1 Sebastian names
+        renamed, merged, n_mesh, merged_bone_to_tew = rename_and_merge_to_tew1(
+            src, pid, merge_aux=st.merge_aux_weights, return_merged_map=True
+        )
 
-        # Step 4: Copy physics bones & bind all custom meshes to TEW1 template rig
+        # Step 4: Copy physics bones, bake mesh transforms (eliminates 65x unapplied scale!) & bind to TEW1 rig
         copied_phys = 0
         meshes = attached_meshes(src)
         if st.migrate_to_tew_rig:
-            copied_phys = _copy_physics_bones_to_target(src, tgt, meshes)
+            copied_phys = _copy_physics_bones_to_target(src, tgt, meshes, merged_bone_to_tew=merged_bone_to_tew)
             for obj in meshes:
-                wm = obj.matrix_world.copy()
-                obj.parent = tgt
-                obj.matrix_world = wm
+                _bake_mesh_transform_to_rig(obj, tgt)
                 has_arm = False
                 for mod in obj.modifiers:
                     if mod.type == "ARMATURE":
@@ -1151,10 +1484,11 @@ class TEW1OneClickAlignAndBind(bpy.types.Operator):
         if st.fix_medial_shoulder_weights and meshes:
             fixed_sh_verts, _ = apply_medial_shoulder_weight_fix(tgt, meshes, src_upper_y_override=src_upper_y)
 
+        extra_rep = f" | 纠偏挂件 {reparented_aux}" if reparented_aux else ""
         self.report(
             {"INFO"},
             f"[{pid}] 一键对骨绑定完成！缩放 {scale:.2f}× | 对齐 {aligned_limbs} 节肢体 | 重命名 {renamed} 骨 | "
-            f"合并 {merged} 辅助权重 | 防双开门修正 {fixed_sh_verts} 顶点 | 迁移 {copied_phys} 物理骨 | 绑定 {n_mesh} 个网格",
+            f"合并 {merged} 辅助权重 | 防双开门修正 {fixed_sh_verts} 顶点 | 迁移 {copied_phys} 物理骨{extra_rep} | 绑定 {n_mesh} 个网格",
         )
         return {"FINISHED"}
 

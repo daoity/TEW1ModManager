@@ -2,10 +2,10 @@
 bl_info = {
     "name": "TEW1 BMD6 & TEW Physical 制作套件 (Blender 4-5)",
     "author": "TEW1 Mod Tools",
-    "version": (2, 9, 0),
+    "version": (3, 0, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (TEW Mesh / TEW Physical) & File > Import / Export",
-    "description": "兼容 Blender 4.0–5.2+：支持 Steam 正版库自动识别与原版模型提取、自动回收隐藏废槽(彻底解决pl0000_ng超31槽报错)、MMD/VRChat 一键对骨（防双开门窄肩+脚掌1:1+内衣防穿模）、按贴图去重免转DDS/透纱材质、断肢拆分、TEW Physical 物理与 TEW Facial 表情。",
+    "description": "兼容 Blender 4.0–5.2+：一键导出全章节 27 模型（实机/高清过场/断肢）+ 多物理 VB 的 tew1_dyn.bin v3、Steam 正版直提模板、删原版槽自动回收防超 31、MMD/VRChat 关节拟合对骨（防双开门+脚掌1:1+Bip001合并）、透明高光壳自动 BC3 材质。",
     "category": "Import-Export",
 }
 
@@ -320,16 +320,19 @@ def export_model(filename, rig, continuous):
             if slot in selected or not 0 <= slot < len(surfaces):
                 raise ValueError(f'重复或无效的 BMD6 槽号 {slot}。')
             selected[slot] = obj
-    for slot, obj in selected.items():
-        surfaces[slot] = export_surface(obj, rig, surfaces[slot], model.skeleton, continuous)
+    for slot in range(len(model.surfaces)):
+        if slot in selected:
+            surfaces[slot] = export_surface(selected[slot], rig, surfaces[slot], model.skeleton, continuous)
+        else:
+            # Template slot deleted/missing in Blender: safely zero-hide triangles (preserves Havok vertices!)
+            surfaces[slot] = replace(surfaces[slot], indices=np.zeros((1, 3), dtype=">u2"))
     if appends:
-        # Recycle zero-hidden non-Havok stock slots first so pl0000_ng (31 stock slots) never overflows 31!
+        # Recycle zero-hidden OR deleted non-Havok stock slots first so pl0000_ng (31 stock slots) never overflows 31!
         # Keep Havok surfaces (m_hair / *__clt*) strictly untouched at their original slot index.
         recyclable = [
             slot for slot in range(len(model.surfaces))
-            if slot in selected
-            and selected[slot].get("tew1_zero_hide")
-            and not is_havok_surface(model.surfaces[slot].name)
+            if not is_havok_surface(model.surfaces[slot].name)
+            and (slot not in selected or selected[slot].get("tew1_zero_hide"))
         ]
 
         def _is_sheer(pair):
@@ -489,7 +492,7 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.TOPBAR_MT_file_import.append(import_menu)
     bpy.types.TOPBAR_MT_file_export.append(export_menu)
-    from . import dismember, dyn_export, facial_author, hair_author, rig_tools, tango_extract, tex_encode, ui_panels, workflow
+    from . import dismember, dyn_export, facial_author, full_chapters, hair_author, rig_tools, tango_extract, tex_encode, ui_panels, workflow
     tango_extract.register()
     dismember.register()
     rig_tools.register()
@@ -498,12 +501,14 @@ def register():
     hair_author.register()
     facial_author.register()
     dyn_export.register()
+    full_chapters.register()
     ui_panels.register()
 
 
 def unregister():
-    from . import dismember, dyn_export, facial_author, hair_author, rig_tools, tango_extract, tex_encode, ui_panels, workflow
+    from . import dismember, dyn_export, facial_author, full_chapters, hair_author, rig_tools, tango_extract, tex_encode, ui_panels, workflow
     ui_panels.unregister()
+    full_chapters.unregister()
     dyn_export.unregister()
     facial_author.unregister()
     hair_author.unregister()

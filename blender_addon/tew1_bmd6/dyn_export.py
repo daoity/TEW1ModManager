@@ -2,6 +2,7 @@
 Allows any Mod creator to author hair/cloth chains, 5-slot bone colliders, emissive surface tags,
 and optional Blender Shape Keys on any character and export base/generated/tew1_dyn.bin (v2)."""
 
+from hashlib import sha256
 from pathlib import Path, PurePosixPath
 import struct
 
@@ -20,9 +21,39 @@ from .hair_author import (
 )
 
 MAGIC = b"TEWH"
-VERSION = 2
+VERSION = 3
 
 COLLIDER_BONES = ("head", "neck_00", "spine_02", "l_shoulder", "r_shoulder")
+
+
+def _detect_chain_anchor_bone(rig, first_bone):
+    """Walk up first_bone's parents to pick the best TEW1 native anchor bone (head/pelvis/spine_02/l_shoulder/r_shoulder/neck_00)."""
+    cur = first_bone.parent
+    while cur is not None:
+        n = cur.name
+        if n == "head":
+            return "head"
+        if n in ("neck_00", "neck_01"):
+            return "neck_00"
+        if n == "spine_02":
+            return "spine_02"
+        if n in ("pelvis", "l_thigh", "r_thigh", "l_shin", "r_shin", "l_foot", "r_foot", "belt_01"):
+            return "pelvis"
+        if n in ("spine_00", "spine_01"):
+            # Lower-torso coat/skirt chains anchored below chest follow pelvis/waist more cleanly
+            sp2 = rig.data.bones.get("spine_02")
+            if sp2 and first_bone.head_local.z < sp2.head_local.z - 2.0:
+                return "pelvis"
+            return "spine_02"
+        if n in ("l_shoulder", "l_upperarm", "l_forearm", "l_hand"):
+            return "l_shoulder"
+        if n in ("r_shoulder", "r_upperarm", "r_forearm", "r_hand"):
+            return "r_shoulder"
+        cur = cur.parent
+    head_b = rig.data.bones.get("head")
+    if head_b and first_bone.head_local.z < head_b.head_local.z - 15.0:
+        return "pelvis"
+    return "head"
 
 # 15 standard expression channels with flexible English / Chinese / MMD Japanese Shape Key aliases
 CHANNEL_ALIASES = (
@@ -236,6 +267,43 @@ def validate_physics_setup(rig, overlay_dir=""):
         if col.get("bone") not in COLLIDER_BONES:
             warnings.append(f"碰撞体 '{col.get('name')}' 绑定在非标准槽骨骼 '{col.get('bone')}'，导出时将被跳过（仅支持 {', '.join(COLLIDER_BONES)}）。")
 
+    # Check rest-pose collider penetration for head-anchored hair chains (catches Frame-1 explosion!)
+    if chains and colliders:
+        col_segs = []
+        for col in colliders:
+            bn = col.get("bone")
+            if bn in rig.data.bones:
+                m_bl = np.array(rig.data.bones[bn].matrix_local, dtype=float)
+                sa = m_bl[:3, :3] @ np.array(col["start"], dtype=float) + m_bl[:3, 3]
+                ea = m_bl[:3, :3] @ np.array(col["end"], dtype=float) + m_bl[:3, 3]
+                col_segs.append((col.get("name", bn), sa, ea, float(col["radius"])))
+        pen_chains = []
+        for ch in chains:
+            bs = [rig.data.bones.get(n) for n in ch.get("bones", [])]
+            if not bs or any(b is None for b in bs):
+                continue
+            if _detect_chain_anchor_bone(rig, bs[0]) != "head":
+                continue
+            pts = [np.array(b.head_local, dtype=float) for b in bs[1:]] + [np.array(bs[-1].tail_local, dtype=float)]
+            ch_r = float(ch.get("radius", 0.35))
+            worst = 999.0
+            for p in pts:
+                for _cn, sa, ea, cr in col_segs:
+                    ab = ea - sa
+                    l2 = float(np.dot(ab, ab))
+                    t = 0.0 if l2 < 1e-10 else max(0.0, min(1.0, float(np.dot(p - sa, ab) / l2)))
+                    d = float(np.linalg.norm(p - (sa + ab * t))) - (cr + ch_r)
+                    if d < worst:
+                        worst = d
+            if worst < -0.05:
+                pen_chains.append(f"{ch['name']}({worst:.1f})")
+        if pen_chains:
+            sample = ", ".join(pen_chains[:5]) + ("..." if len(pen_chains) > 5 else "")
+            warnings.append(
+                f"有 {len(pen_chains)} 条发链在静止姿势就穿透了碰撞体（进游戏会炸毛/抽搐）：{sample}。"
+                f"请重新点击「一键生成默认人形 5 碰撞体」（会自动防穿透校准）或手动缩小碰撞体半径！"
+            )
+
     if overlay_dir.strip():
         gen_dir = Path(bpy.path.abspath(overlay_dir)).resolve() / "base" / "generated"
         bmds = list(gen_dir.rglob("*.bmd6model")) if gen_dir.is_dir() else []
@@ -257,25 +325,45 @@ def export_dyn_pack(rig, overlay_dir, include_extra_emissive=True):
     if not bmd_files:
         raise ValueError("base/generated 中没有找到任何 .bmd6model 文件。")
 
-    # 1. Read hair chains & colliders from rig profile
+    # 1. Read hair / cloth chains & colliders from rig profile
     data = hair_profile(rig)
     chains_out = []
     bone_name_to_idx = {}
     if data.get("chains"):
         validated = validated_chains(rig, data)
         for settings, bones in validated:
-            nodes = [np.array(bones[0].bone.head_local, dtype=float)]
+            if len(bone_name_to_idx) + len(bones) > 254:
+                raise ValueError(
+                    f"物理链总骨骼数超过运行时单字节索引上限 254（当前累计 {len(bone_name_to_idx) + len(bones)} 节），请精简部分短链。"
+                )
+            # Use each bone's exact head_local (never previous bone's tail_local which can have a gap in MMD rigs!)
+            nodes = [np.array(b.bone.head_local, dtype=float) for b in bones]
+            nodes.append(np.array(bones[-1].bone.tail_local, dtype=float))
             for b in bones:
                 bone_name_to_idx[b.name] = len(bone_name_to_idx)
-                nodes.append(np.array(b.bone.tail_local, dtype=float))
             chains_out.append({
                 "num_bones": len(bones),
                 "stiffness": float(settings["stiffness"]),
                 "damping": float(settings["damping"]),
                 "gravity": float(settings["gravity"]),
                 "radius": float(settings["radius"]),
+                "anchor_bone": _detect_chain_anchor_bone(rig, bones[0].bone),
                 "nodes": np.asarray(nodes, dtype=float),
             })
+
+    # Choose the 5-slot colRemap layout: if any chain anchors to pelvis (coat/skirt/ribbon), put pelvis in slot 1!
+    needs_pelvis_anchor = any(ch["anchor_bone"] == "pelvis" for ch in chains_out)
+    col_bones_used = ("head", "pelvis", "spine_02", "l_shoulder", "r_shoulder") if needs_pelvis_anchor else COLLIDER_BONES
+    for ch in chains_out:
+        ab = ch["anchor_bone"]
+        if ab == "head":
+            ch["anchor_slot"] = 0
+        elif ab in col_bones_used:
+            ch["anchor_slot"] = col_bones_used.index(ab) + 1
+        elif ab == "neck_00":
+            ch["anchor_slot"] = 0
+        else:
+            ch["anchor_slot"] = 0
 
     colliders_out = []
     for col in data.get("colliders", []):
@@ -285,11 +373,16 @@ def export_dyn_pack(rig, overlay_dir, include_extra_emissive=True):
         m_bl = np.array(rig.data.bones[bname].matrix_local, dtype=float)
         s_arm = m_bl[:3, :3] @ np.array(col["start"], dtype=float) + m_bl[:3, 3]
         e_arm = m_bl[:3, :3] @ np.array(col["end"], dtype=float) + m_bl[:3, 3]
-        colliders_out.append((COLLIDER_BONES.index(bname), s_arm, e_arm, float(col["radius"])))
+        if bname in col_bones_used:
+            slot_idx = col_bones_used.index(bname)
+        else:
+            # neck_00 collider remaps cleanly onto head slot 0 (coords are already in arm bind space!)
+            slot_idx = 0
+        colliders_out.append((slot_idx, s_arm, e_arm, float(col["radius"])))
     if len(colliders_out) > MAX_RUNTIME_COLLIDERS:
         raise ValueError(f"有效碰撞体数量 ({len(colliders_out)}) 超过上限 {MAX_RUNTIME_COLLIDERS}。")
 
-    # 2. Gather child meshes (hair weighted, shape-keyed, and/or emissive candidates)
+    # 2. Gather child meshes (hair/cloth weighted, shape-keyed, and/or emissive candidates)
     child_meshes = [o for o in rig.children if o.type == "MESH" and not o.get(ZERO_HIDE)]
     mesh_infos = []
     for obj in child_meshes:
@@ -304,14 +397,25 @@ def export_dyn_pack(rig, overlay_dir, include_extra_emissive=True):
         if "kd" not in m:
             m["kd"] = _build_kdtree(m["pts"])
     rig_head_pos = np.array(rig.data.bones["head"].head_local, dtype=float) if "head" in rig.data.bones else np.zeros(3)
+    rig_head_inv = None
+    try:
+        from . import TEMPLATE, template_bytes
+        if TEMPLATE in rig:
+            rig_tpl_skel = bmd6.read_model(template_bytes(rig)).skeleton
+            if "head" in rig_tpl_skel.names:
+                rig_head_inv = np.vstack((rig_tpl_skel.inverse[rig_tpl_skel.names.index("head")], (0.0, 0.0, 0.0, 1.0)))
+    except Exception:
+        rig_head_inv = None
 
     if not hair_sources and not face_sources and not include_extra_emissive:
         raise ValueError("骨架下未找到物理发束权重、形态键，且未开启全身自发光标记。")
 
-    # 3. Match against all BMD6 models in overlay
+    # 3. Match against all BMD6 models in overlay (v3 supports multiple independent physics VBs + chunk dedup!)
     skeletons_by_head = {}
     hair_matches = {}
-    hair_weights_encoded = None
+    hair_weights_chunks = []
+    hair_weight_dedup = {}  # sha256(w_chunk) -> weight_offset (shares identical weight tables across all 27 chapters!)
+    total_hair_weight_verts = 0
     face_matches = {}
     extra_char_fps = {}
 
@@ -322,13 +426,19 @@ def export_dyn_pack(rig, overlay_dir, include_extra_emissive=True):
             continue
         head_idx = skel.names.index("head")
         head_remap = int(skel.remap[head_idx])
-        model_head_pos = skel.joints["head"]
-        delta_head = model_head_pos - rig_head_pos
-        head_align = np.eye(4)
-        head_align[:3, 3] = delta_head
+        if rig_head_inv is not None:
+            dst_head_inv = np.vstack((skel.inverse[head_idx], (0.0, 0.0, 0.0, 1.0)))
+            head_align = np.linalg.solve(dst_head_inv, rig_head_inv)
+        else:
+            model_head_pos = skel.joints["head"]
+            head_align = np.eye(4)
+            head_align[:3, 3] = model_head_pos - rig_head_pos
+        head_rot = head_align[:3, :3]
+        head_trans = head_align[:3, 3]
+        head_rot_inv = np.linalg.inv(head_rot)
 
         if head_remap not in skeletons_by_head:
-            col_remaps = [_pick_bone(skel, cb)[0] for cb in COLLIDER_BONES]
+            col_remaps = [_pick_bone(skel, cb)[0] for cb in col_bones_used]
             jaw_r, jaw_j = _pick_bone(skel, "jaw")
             jaw_probe = jaw_j + np.array([3.2, 0.0, -3.0]) if jaw_r >= 0 else np.zeros(3)
             lid_l_r, lid_l_p = _pick_bone(skel, "eyelid_u_l_middle", "l_eyelid", "eyelid_u_l")
@@ -350,11 +460,14 @@ def export_dyn_pack(rig, overlay_dir, include_extra_emissive=True):
         for s_idx, surf in enumerate(model.surfaces):
             if surf.count < 3 or _is_degenerate_hidden_surface(surf):
                 continue
-            pts_surf = surf.positions.astype(float) - delta_head
+            pts_surf = (surf.positions.astype(float) - head_trans) @ head_rot_inv.T
             pts3 = surf.positions[:3].astype("<f4")
+            raw_v = np.frombuffer(surf.vertices, dtype=np.uint8).reshape(-1, 32)
+            vert0_remap = int(raw_v[0, 28])
+            vert_last_remap = int(raw_v[-1, 28])
             matched_as_hair_or_face = False
 
-            # Match hair / cloth physics source
+            # Match hair / cloth physics source (v3: deduplicate identical weight chunks across chapters!)
             for hs in hair_sources:
                 if not _aabb_close(pts_surf, hs["pts"]):
                     continue
@@ -363,13 +476,8 @@ def export_dyn_pack(rig, overlay_dir, include_extra_emissive=True):
                     w_mapped = hs["hair_w"][nn_idx]
                     if int((w_mapped.max(axis=1) > 0.005).sum()) < 8:
                         continue
-                    # Runtime shares one hair_weights array across all matched hair VBs; ensure same vertCount
-                    if hair_weights_encoded is not None and len(hair_weights_encoded) != surf.count:
-                        continue
-                    fp_key = (head_remap, surf.count, pts3.tobytes())
+                    fp_key = (head_remap, surf.count, vert0_remap, vert_last_remap, pts3.tobytes())
                     if fp_key not in hair_matches:
-                        hair_matches[fp_key] = (head_remap, surf.count, pts3)
-                    if hair_weights_encoded is None:
                         enc_i = np.full((surf.count, 4), 255, dtype=np.uint8)
                         enc_w = np.zeros((surf.count, 4), dtype=np.uint8)
                         for vi in range(surf.count):
@@ -395,11 +503,26 @@ def export_dyn_pack(rig, overlay_dir, include_extra_emissive=True):
                             for k, ((b, _), qw) in enumerate(zip(items, q)):
                                 enc_i[vi, k] = b
                                 enc_w[vi, k] = qw
-                        hair_weights_encoded = np.hstack((enc_i, enc_w))
+                        w_chunk = np.hstack((enc_i, enc_w))
+                        w_sig = (surf.count, sha256(w_chunk.tobytes()).digest())
+                        if w_sig in hair_weight_dedup:
+                            w_off = hair_weight_dedup[w_sig]
+                        else:
+                            if total_hair_weight_verts + surf.count > 262144:
+                                continue
+                            w_off = total_hair_weight_verts
+                            hair_weight_dedup[w_sig] = w_off
+                            hair_weights_chunks.append(w_chunk)
+                            total_hair_weight_verts += surf.count
+                        match_any_bone = 1 if vert0_remap != head_remap else 0
+                        hair_matches[fp_key] = (
+                            head_remap, vert0_remap, 2, vert_last_remap,
+                            surf.count, pts3, match_any_bone, w_off,
+                        )
                     matched_as_hair_or_face = True
                     break
 
-            # Match face shape-key source
+            # Match face shape-key source (rotate morph deltas into target chapter skeleton's head space!)
             for fs in face_sources:
                 if not _aabb_close(pts_surf, fs["pts"]):
                     continue
@@ -410,7 +533,7 @@ def export_dyn_pack(rig, overlay_dir, include_extra_emissive=True):
                         channels = []
                         any_ch = False
                         for ci in range(len(CHANNEL_ALIASES)):
-                            d = fs["morphs"][ci][nn_idx]
+                            d = fs["morphs"][ci][nn_idx] @ head_rot.T
                             mag = np.linalg.norm(d, axis=1)
                             active = np.where(mag > 1e-4)[0]
                             if len(active) > 0:
@@ -421,9 +544,8 @@ def export_dyn_pack(rig, overlay_dir, include_extra_emissive=True):
                     matched_as_hair_or_face = True
                     break
 
-            # Section 6 (v2): Extra Character Surface Fingerprints for F7/F8/F9 Self-Illumination
+            # Section 6: Extra Character Surface Fingerprints for F7/F8/F9 Self-Illumination
             if include_extra_emissive and not matched_as_hair_or_face and len(extra_char_fps) < 4096:
-                # Only register custom forward-shader surfaces (skip unedited stock Sebastian materials)
                 is_custom_mat = surf.material.startswith("textures/") and "characters/pl/" not in surf.material
                 if is_custom_mat:
                     excluded = False
@@ -442,11 +564,13 @@ def export_dyn_pack(rig, overlay_dir, include_extra_emissive=True):
     if not hair_matches and not face_matches and not extra_char_fps:
         raise ValueError("未在挂载目录的 BMD6 模型中匹配到当前角色的头发、面部或自定义自发光网格。")
 
-    if hair_weights_encoded is None:
+    if hair_weights_chunks:
+        hair_weights_encoded = np.vstack(hair_weights_chunks)
+    else:
         hair_weights_encoded = np.zeros((0, 8), dtype=np.uint8)
         hair_matches = {}
 
-    # 4. Write tew1_dyn.bin (v2)
+    # 4. Write tew1_dyn.bin (v3)
     out_path = gen_dir / "tew1_dyn.bin"
     buf = bytearray()
     buf.extend(MAGIC)
@@ -484,9 +608,10 @@ def export_dyn_pack(rig, overlay_dir, include_extra_emissive=True):
             float(rad),
         ))
 
-    # Section 4: Hair fingerprints + shared hair weights
-    for hr, vcnt, pts3 in hair_matches.values():
-        buf.extend(struct.pack("<B3xI", hr, vcnt))
+    # Section 4: Hair/cloth fingerprints (v3.2 vert0Remap + vertLastRemap) + concatenated weights
+    hair_fp_list = list(hair_matches.values())
+    for hr, v0r, uv0, vlr, vcnt, pts3, _anyb, _woff in hair_fp_list:
+        buf.extend(struct.pack("<BBBBI", hr, v0r, uv0, vlr, vcnt))
         buf.extend(pts3.tobytes())
     buf.extend(struct.pack("<I", len(hair_weights_encoded)))
     if len(hair_weights_encoded) > 0:
@@ -501,11 +626,20 @@ def export_dyn_pack(rig, overlay_dir, include_extra_emissive=True):
             for vi, dx, dy, dz in ch_entries:
                 buf.extend(struct.pack("<H2x3f", vi, dx, dy, dz))
 
-    # Section 6 (v2): Extra Character Surface Fingerprints (F7/F8/F9 self-illumination)
+    # Section 6 (v2+): Extra Character Surface Fingerprints (F7/F8/F9 self-illumination)
     buf.extend(struct.pack("<I", len(extra_char_fps)))
     for vcnt, pts3 in extra_char_fps.values():
         buf.extend(struct.pack("<I", vcnt))
         buf.extend(pts3.tobytes())
+
+    # Section 7 (v3): Per-chain anchorSlot + Per-hairFP matchAnyBone & weightOffset
+    for ch in chains_out:
+        buf.extend(struct.pack("<B", ch["anchor_slot"]))
+    for _hr, _v0r, _uv0, _vlr, _vcnt, _pts3, anyb, woff in hair_fp_list:
+        buf.extend(struct.pack("<BI", anyb, woff))
+
+    # Section 8 (v3): Clothing Variant Groups (0 by default)
+    buf.extend(struct.pack("<I", 0))
 
     out_path.write_bytes(bytes(buf))
     return {
@@ -573,8 +707,8 @@ class TEW1ExportDynPack(bpy.types.Operator):
             return {"CANCELLED"}
         self.report(
             {"INFO"},
-            f"已导出 tew1_dyn.bin v2（{res['bytes']:,} B | {res['chains']} 链 | {res['colliders']} 碰撞体 | "
-            f"{res['hair_surfaces']} 头发VB | {res['face_surfaces']} 面部VB | {res['extra_emissive']} 自发光VB）"
+            f"已导出 tew1_dyn.bin v{res['version']}（{res['bytes']:,} B | {res['chains']} 链 | {res['colliders']} 碰撞体 | "
+            f"{res['hair_surfaces']} 物理VB | {res['face_surfaces']} 面部VB | {res['extra_emissive']} 自发光VB）"
         )
         return {"FINISHED"}
 
@@ -612,7 +746,7 @@ class TEW1SyncExportAll(bpy.types.Operator):
             return {"CANCELLED"}
         self.report(
             {"INFO"},
-            f"同步导出成功：{path.name} + tew1_dyn.bin v2（{res['chains']} 链 | {res['hair_surfaces']} 头发VB | {res['extra_emissive']} 自发光VB）"
+            f"同步导出成功：{path.name} + tew1_dyn.bin v{res['version']}（{res['chains']} 链 | {res['hair_surfaces']} 物理VB | {res['face_surfaces']} 面部VB | {res['extra_emissive']} 自发光VB）"
         )
         return {"FINISHED"}
 

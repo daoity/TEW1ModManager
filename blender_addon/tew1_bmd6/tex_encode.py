@@ -235,20 +235,32 @@ def _sanitize_slug(text, fallback):
     return slug or fallback
 
 
-def _guess_preset(mat, rgba):
+def _guess_preset(mat, rgba, img_name=""):
     name = mat.name.lower()
+    iname = (img_name or "").lower()
     # 1. Tight innerwear/panties/bra MUST stay opaque BC1 so transparent-padding pixels never turn innerwear sheer!
     if any(k in name for k in ("panty", "panties", "underwear", "innerwear", "inner_wear", "bra", "lingerie", "briefs", "内裤", "内衣", "胖次", "胸罩")):
         return "OPAQUE"
     # 2. Explicit sheer outerwear
     if any(k in name for k in ("sheer", "gauze", "chiffon", "pajama_outer", "outer_sheer", "透纱", "薄纱", "半透外套", "睡衣外套")):
         return "SHEER_OUTER"
-    # 3. Explicit alpha-cutout overlays (eyelashes, blush decals, tears, hair shadow/kiwa, lace)
-    if any(k in name for k in (
-        "lash", "eyelash", "eyebrush", "brow", "tear", "tere", "blush", "shadow", "kiwa", "hacyu",
-        "lace", "alpha", "trans", "cutout", "decal", "睫毛", "眉", "泪", "腮红", "蕾丝", "透明",
-    )):
+    # 3. Explicit alpha-cutout overlays (eyelashes, eyebrows, eye highlights, hair+ highlight shells, blush decals, tears, lace)
+    if (
+        name.endswith("+")
+        or any(k in name for k in (
+            "eyehi", "eye_hi", "highlight", "gloss", "shine", "高光",
+            "lash", "eyelash", "eyebrush", "brow", "tear", "tere", "blush", "shadow", "kiwa", "hacyu",
+            "lace", "alpha", "trans", "cutout", "decal", "睫毛", "睫", "眉", "泪", "腮红", "蕾丝", "透明",
+        ))
+        or iname.endswith(("_h.png", "_h.tga", "_hi.png", "_hi.tga"))
+        or iname in ("hi.png", "hi.tga")
+    ):
         return "CUTOUT"
+    # 3b. Strong alpha-transparency guard: any overlay/decal texture with >70% transparent pixels MUST use BC3 CUTOUT
+    #     (prevents duplicate hair+/eye-highlight shells from rendering as solid black/white opaque shells!)
+    if rgba is not None and not any(k in name for k in ("face", "skin", "body", "脸", "肤", "身")):
+        if float((rgba[:, :, 3] < 128).mean()) > 0.70:
+            return "CUTOUT"
     # 4. Solid hair (never misclassify MMD 32-bit TGA hair atlases with empty padding as CUTOUT!)
     if any(k in name for k in ("hair", "maegami", "bang", "ponytail", "braid", "髪", "发")):
         return "HAIR"
@@ -312,7 +324,7 @@ class TEW1BatchConvertMaterials(bpy.types.Operator):
                 continue
             try:
                 rgba = rgba_from_blender_image(img)
-                preset = _guess_preset(mat, rgba)
+                preset = _guess_preset(mat, rgba, img.name)
                 tex_sig = (img.name, preset)
                 if tex_sig in dedup_by_tex:
                     key = dedup_by_tex[tex_sig]

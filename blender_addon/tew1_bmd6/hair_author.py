@@ -29,7 +29,7 @@ PREVIEW = "tew1_hair_baked"
 SOURCE_ACTION = "tew1_hair_source_action"
 SOURCE_POSE = "tew1_hair_source_pose"
 
-MAX_RUNTIME_CHAINS = 32
+MAX_RUNTIME_CHAINS = 48
 MAX_RUNTIME_COLLIDERS = 16
 
 COLLIDER_BONE_SLOTS = (
@@ -203,33 +203,80 @@ def sync_colliders_from_gizmos(context, rig):
     return len(updated)
 
 
+def _pt_seg_dist_vec(p, a, b):
+    ab = b - a
+    l2 = ab.length_squared
+    if l2 < 1e-10:
+        return (p - a).length
+    t = max(0.0, min(1.0, (p - a).dot(ab) / l2))
+    return (p - (a + ab * t)).length
+
+
 def create_default_humanoid_colliders(context, rig):
-    """Generate calibrated 5-slot humanoid colliders on head/neck_00/spine_02/l_shoulder/r_shoulder."""
+    """Generate calibrated 5-slot humanoid colliders on head/neck_00/spine_02/l_shoulder/r_shoulder.
+    Uses true TEW1 armature coordinates (+X fwd, +Y left, +Z up) converted into each bone's local space
+    (TEW1 bones have local +Y pointing LEFT, NOT UP!) and auto-clamps radii for guaranteed >=1.0 rest clearance."""
     data = profile(rig)
     bones = rig.data.bones
-    # Estimate rig scale from head-to-spine_02 distance (TEW1 Sebastian ~ 18-24 units in cm-ish space)
     if "head" in bones and "spine_02" in bones:
         span = (bones["head"].head_local - bones["spine_02"].head_local).length
-        scale = max(0.05, span / 20.0)
+        scale = max(0.05, span / 16.3)
     else:
         scale = 1.0
 
-    presets = [
-        ("头部", "head",       (0.0,  2.2 * scale, 0.0), (0.0, 9.2 * scale, 0.0), 8.2 * scale),
-        ("颈部", "neck_00",    (0.0,  0.0, 0.0),         (0.0, 6.0 * scale, 0.0), 5.0 * scale),
-        ("胸背", "spine_02",   (0.0, -3.0 * scale, 0.0), (0.0, 9.5 * scale, 0.0), 11.5 * scale),
-        ("左肩", "l_shoulder", (0.0,  2.0 * scale, 0.0), (0.0, 11.0 * scale, 0.0), 6.2 * scale),
-        ("右肩", "r_shoulder", (0.0,  2.0 * scale, 0.0), (0.0, 11.0 * scale, 0.0), 6.2 * scale),
-    ]
-    created = 0
-    for label, bname, s, e, rad in presets:
-        if bname not in bones:
+    # Define 5 anatomically-aligned capsules in ARMATURE SPACE (+X forward, +Y left, +Z up)
+    specs = []
+    if "head" in bones:
+        h = bones["head"].head_local
+        specs.append(("头部", "head", h + Vector((-0.6, 0.0, 2.0)) * scale, h + Vector((-0.6, 0.0, 7.2)) * scale, 4.4 * scale))
+    if "neck_00" in bones:
+        n = bones["neck_00"].head_local
+        specs.append(("颈部", "neck_00", n + Vector((0.0, 0.0, -1.0)) * scale, n + Vector((0.3, 0.0, 3.8)) * scale, 2.7 * scale))
+    if "spine_02" in bones:
+        sp = bones["spine_02"].head_local
+        specs.append(("胸背", "spine_02", sp + Vector((-0.5, 0.0, -6.5)) * scale, sp + Vector((-0.5, 0.0, 5.5)) * scale, 5.6 * scale))
+    if "l_shoulder" in bones:
+        ls = bones["l_shoulder"].head_local
+        specs.append(("左肩", "l_shoulder", ls + Vector((0.0, 1.2, -1.0)) * scale, ls + Vector((0.0, 5.5, -2.2)) * scale, 2.8 * scale))
+    if "r_shoulder" in bones:
+        rs = bones["r_shoulder"].head_local
+        specs.append(("右肩", "r_shoulder", rs + Vector((0.0, -1.2, -1.0)) * scale, rs + Vector((0.0, -5.5, -2.2)) * scale, 2.8 * scale))
+
+    # Collect head-anchored hair chain nodes so we NEVER create a collider penetrating hair at rest!
+    from .dyn_export import _detect_chain_anchor_bone
+    head_chain_pts = []
+    for ch in data.get("chains", []):
+        bnames = ch.get("bones", [])
+        bs = [bones.get(n) for n in bnames]
+        if not bs or any(b is None for b in bs):
             continue
+        if _detect_chain_anchor_bone(rig, bs[0]) != "head":
+            continue
+        ch_rad = float(ch.get("radius", 0.35))
+        pts = [b.head_local for b in bs[1:]] + [bs[-1].tail_local]
+        for pt in pts:
+            head_chain_pts.append((pt, ch_rad))
+
+    created = 0
+    for label, bname, s_arm, e_arm, rad in specs:
+        # Auto-clamp collider radius so every head-anchored hair chain has >= 1.0 clearance at rest (zero Frame-1 explosion!)
+        if head_chain_pts:
+            max_safe = rad
+            for pt, ch_rad in head_chain_pts:
+                d = _pt_seg_dist_vec(pt, s_arm, e_arm)
+                safe_r = d - ch_rad - 1.0 * scale
+                if safe_r < max_safe:
+                    max_safe = safe_r
+            rad = max(1.0 * scale, min(rad, max_safe))
+
+        b_inv = bones[bname].matrix_local.inverted_safe()
+        s_loc = b_inv @ s_arm
+        e_loc = b_inv @ e_arm
         item = {
             "name": label,
             "bone": bname,
-            "start": [round(float(x), 3) for x in s],
-            "end": [round(float(x), 3) for x in e],
+            "start": [round(float(x), 3) for x in s_loc],
+            "end": [round(float(x), 3) for x in e_loc],
             "radius": round(float(rad), 3),
         }
         upsert(data["colliders"], "name", item)
@@ -404,6 +451,11 @@ class TEW1HairSettings(bpy.types.PropertyGroup):
         default=DEFAULT_CHAIN_KEYWORDS,
         description="逗号分隔，用于一键识别头发/飘带/裙摆骨骼链",
     )
+    skip_short_bangs: BoolProperty(
+        name="自动跳过贴额短刘海（防穿额头/炸毛）",
+        default=True,
+        description="开启后自动跳过贴在额头/脸颊上的短刘海骨骼（<=3节且贴近头部），仅保留长发、马尾、飘带与衣摆裙摆，避免进游戏刘海炸毛或穿进脸部",
+    )
     active_chain_index: IntProperty(name="当前链序号", default=0, min=0, update=_on_chain_index_changed)
 
     label: StringProperty(name="碰撞体名称", default="头部", description="碰撞体的自定义显示名称（如 头部 / 胸背 / 左肩）")
@@ -502,18 +554,23 @@ class TEW1AutoDetectChains(bpy.types.Operator):
             low = bname.lower()
             return any(k in low for k in keywords) if keywords else True
 
-        # Find roots of matching chains
+        # Find roots of matching chains, skip parent stubs before forks (e.g. Hair024_M -> Hair025_M -> {马尾1.L, 马尾1.R}),
+        # optionally skip short forehead bangs, prioritize longer chains first, and respect runtime caps (<=48 chains, <=254 bones).
         data = profile(rig)
         used = {b for ch in data["chains"] for b in ch["bones"]}
-        added = 0
+        total_bones = sum(len(ch["bones"]) for ch in data["chains"])
+        head_bone = rig.data.bones.get("head")
+        head_pos = head_bone.head_local if head_bone else Vector((0.0, 0.0, 83.0))
+
+        raw_candidates = []
+        seen_roots = set()
         for bone in rig.data.bones:
-            if len(data["chains"]) >= MAX_RUNTIME_CHAINS:
-                break
-            if bone.name in used or not matches(bone.name):
+            if bone.name in used or bone.name in seen_roots or not matches(bone.name):
                 continue
             if bone.parent is not None and matches(bone.parent.name) and bone.parent.name not in used:
-                continue
-            # Trace unbranched chain forward
+                parent_kids = [c for c in bone.parent.children if matches(c.name) and c.name not in used]
+                if len(parent_kids) == 1:
+                    continue
             chain = [bone.name]
             cur = bone
             while True:
@@ -523,17 +580,58 @@ class TEW1AutoDetectChains(bpy.types.Operator):
                 cur = kids[0]
                 chain.append(cur.name)
             if len(chain) >= 2:
-                item = {
-                    "name": chain[0],
-                    "bones": chain,
-                    "stiffness": float(state.stiffness),
-                    "damping": float(state.damping),
-                    "gravity": float(state.gravity),
-                    "radius": float(state.strand_radius),
-                }
-                data["chains"].append(item)
-                used.update(chain)
-                added += 1
+                raw_candidates.append(chain)
+                seen_roots.update(chain)
+
+        # Exclude any parent stub chain whose tip forks into child chains that are also candidates
+        # (prevents ponytail root tearing when parent stub & forked child chains simulate independently!)
+        cand_roots = {c[0] for c in raw_candidates}
+        candidates = []
+        for chain in raw_candidates:
+            tip_bone = rig.data.bones.get(chain[-1])
+            if tip_bone and any(k.name in cand_roots for k in tip_bone.children):
+                continue
+            # Optionally skip short forehead/skull-hugging bangs (<=3 bones, short total length near head)
+            if state.skip_short_bangs and len(chain) <= 3:
+                b0 = rig.data.bones[chain[0]]
+                bt = rig.data.bones[chain[-1]]
+                total_len = (bt.tail_local - b0.head_local).length
+                near_head = (b0.head_local.z >= head_pos.z - 2.5) and ((b0.head_local - head_pos).length < 13.0)
+                if near_head and total_len < 10.0:
+                    continue
+            candidates.append(chain)
+
+        # Longer chains (ponytails, coat tails, long ribbons) come first so short chains never crowd them out
+        candidates.sort(key=lambda c: (-len(c), c[0]))
+        from .dyn_export import _detect_chain_anchor_bone
+        added = 0
+        for chain in candidates:
+            if len(data["chains"]) >= MAX_RUNTIME_CHAINS:
+                break
+            if total_bones + len(chain) > 254:
+                continue
+            first_b = rig.data.bones[chain[0]]
+            anc = _detect_chain_anchor_bone(rig, first_b)
+            # Use clean damped cloth params for torso/pelvis cloth/skirt chains, and preset params for hair
+            if anc != "head":
+                c_stiff, c_damp, c_grav, c_rad = 180.0, 0.38, 9.0, 2.5
+            else:
+                c_stiff = float(state.stiffness)
+                c_damp = float(state.damping)
+                c_grav = float(state.gravity)
+                c_rad = float(state.strand_radius)
+            item = {
+                "name": chain[0],
+                "bones": chain,
+                "stiffness": c_stiff,
+                "damping": c_damp,
+                "gravity": c_grav,
+                "radius": c_rad,
+            }
+            data["chains"].append(item)
+            used.update(chain)
+            total_bones += len(chain)
+            added += 1
 
         if added == 0:
             self.report({"WARNING"}, "未自动识别到新的多节物理骨骼链，请检查关键词或在姿态模式手动选中骨骼添加。")

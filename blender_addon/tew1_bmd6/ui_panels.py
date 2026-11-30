@@ -126,9 +126,11 @@ class VIEW3D_PT_tew1_io(bpy.types.Panel):
                 col.label(text=f"导出表面数: {total_surfs} / {MAX_SAFE_SURFACES} (可回收废槽 {recyc})", icon=icon)
 
             actions = layout.column(align=True)
-            actions.scale_y = 1.15
-            actions.operator("export_scene.tew1_overlay_model", text="导出 BMD6 到挂载目录", icon="EXPORT")
-            actions.operator("export_scene.tew1_sync_export_all", text="一键同步导出 BMD6 + 物理表情包", icon="FILE_REFRESH")
+            actions.scale_y = 1.2
+            actions.operator("export_scene.tew1_sync_export_full_chapters", text="一键导出全章节 27 模型 + 物理表情包", icon="WORLD")
+            actions.scale_y = 1.05
+            actions.operator("export_scene.tew1_sync_export_all", text="仅同步导出当前模型 + tew1_dyn.bin", icon="FILE_REFRESH")
+            actions.operator("export_scene.tew1_overlay_model", text="仅导出当前 BMD6 到挂载目录", icon="EXPORT")
 
 
 class VIEW3D_PT_tew1_rig_tools(bpy.types.Panel):
@@ -151,6 +153,7 @@ class VIEW3D_PT_tew1_rig_tools(bpy.types.Panel):
 
         opts = box.column(align=True)
         opts.prop(rt, "preserve_original_proportions")
+        opts.prop(rt, "fit_joints_to_target")
         opts.prop(rt, "fix_medial_shoulder_weights")
         opts.prop(rt, "align_limb_pose")
         opts.prop(rt, "merge_aux_weights")
@@ -335,6 +338,7 @@ class VIEW3D_PT_tew1_phys_overview(bpy.types.Panel):
         auto = layout.box()
         auto.label(text="快速开始：自动扫描发骨/飘带/裙摆链", icon="BONE_DATA")
         auto.prop(state, "physics_preset", text="默认风格")
+        auto.prop(state, "skip_short_bangs")
         auto.prop(state, "autodetect_keywords", text="关键词")
         btn = auto.row()
         btn.scale_y = 1.15
@@ -552,7 +556,7 @@ class VIEW3D_PT_tew1_phys_facial(bpy.types.Panel):
 
 class VIEW3D_PT_tew1_phys_export(bpy.types.Panel):
     bl_idname = "VIEW3D_PT_tew1_phys_export"
-    bl_label = "6. 校验并导出物理表情包 (v2)"
+    bl_label = "6. 校验并导出全章节/物理表情包 (v3)"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "TEW Physical"
@@ -565,10 +569,13 @@ class VIEW3D_PT_tew1_phys_export(bpy.types.Panel):
         col = layout.column(align=True)
         col.operator("object.tew1_validate_physics", text="物理与表情导出前检查", icon="CHECKMARK")
         main = layout.column(align=True)
-        main.scale_y = 1.2
-        main.operator("export_scene.tew1_sync_export_all", text="一键同步导出 BMD6 + tew1_dyn.bin", icon="FILE_REFRESH")
-        main.operator("export_scene.tew1_dyn_pack", text="仅重编译导出 tew1_dyn.bin (v2)", icon="EXPORT")
-        main.operator("export_scene.tew1_pack_mod_zip", text="一键打包为 Mod ZIP", icon="FILE_FOLDER")
+        main.scale_y = 1.25
+        main.operator("export_scene.tew1_sync_export_full_chapters", text="一键导出全章节 27 模型 + 物理表情包", icon="WORLD")
+        sub_exp = layout.column(align=True)
+        sub_exp.scale_y = 1.05
+        sub_exp.operator("export_scene.tew1_sync_export_all", text="仅同步导出当前模型 + tew1_dyn.bin v3", icon="FILE_REFRESH")
+        sub_exp.operator("export_scene.tew1_dyn_pack", text="仅重编译导出 tew1_dyn.bin (v3)", icon="EXPORT")
+        sub_exp.operator("export_scene.tew1_pack_mod_zip", text="一键打包为 Mod ZIP", icon="FILE_FOLDER")
 
         layout.separator(factor=0.4)
         io_row = layout.row(align=True)
